@@ -5,7 +5,7 @@
 # 核心功能: 监听并处理全局指令回调，安全下发 OTA、Webhook、节点改名及僵尸节点清洗
 # ==========================================================
 
-CONF="/opt/ip_sentinel_master/master.conf"
+CONF="${IP_SENTINEL_MASTER_CONF:-/opt/ip_sentinel_master/master.conf}"
 [ ! -f "$CONF" ] && exit 1
 source "$CONF"
 
@@ -204,6 +204,117 @@ db_exec "ALTER TABLE ip_trend_log ADD COLUMN goog_status TEXT DEFAULT 'Unknown';
 db_exec "ALTER TABLE ip_trend_log ADD COLUMN gpt_status TEXT DEFAULT 'Unknown';" 2>/dev/null
 
 # ==========================================================
+# 节点注册: 解析 #REGISTER# 载荷、SSRF 校验并入库
+# Telegram 消息与本地 register 子命令共用，保证两条入口的校验与入库逻辑一致
+# ==========================================================
+REGISTER_LOCAL="false"
+
+_register_reply() {
+    if [ "$REGISTER_LOCAL" == "true" ]; then
+        printf '%s\n' "${2//%0A/$'\n'}"
+    else
+        send_msg "$1" "$2"
+    fi
+}
+
+register_node() {
+    local CHAT_ID="$1"
+    local TEXT="$2"
+    local REG_LINE FIELD_COUNT MAGIC RAW_REGION RAW_NODE RAW_IP RAW_PORT RAW_ALIAS RAW_OTA
+    local AGENT_REGION NODE_NAME AGENT_IP AGENT_PORT NODE_ALIAS AGENT_OTA
+    local _ssrf_hit _seg _ip_parts FMT_AGENT_IP MAIN_SHOW_IP BACKUP_SHOW_IP SHOW_MSG
+    local REGION_DATA BTNS REGION_NAME NODE_COUNT FLAG
+    REG_LINE=$(echo "$TEXT" | grep "#REGISTER#" | head -n 1 | tr -d '\` ')
+
+    FIELD_COUNT=$(echo "$REG_LINE" | awk -F'|' '{print NF}')
+    if [ "$FIELD_COUNT" -ge 7 ]; then
+        IFS='|' read -r MAGIC RAW_REGION RAW_NODE RAW_IP RAW_PORT RAW_ALIAS RAW_OTA <<< "$REG_LINE"
+    elif [ "$FIELD_COUNT" -eq 6 ]; then
+        IFS='|' read -r MAGIC RAW_REGION RAW_NODE RAW_IP RAW_PORT RAW_ALIAS <<< "$REG_LINE"
+        RAW_OTA="false"
+    elif [ "$FIELD_COUNT" -eq 5 ]; then
+        IFS='|' read -r MAGIC RAW_REGION RAW_NODE RAW_IP RAW_PORT <<< "$REG_LINE"
+        RAW_ALIAS="$RAW_NODE"
+        RAW_OTA="false"
+    else
+        IFS='|' read -r MAGIC RAW_NODE RAW_IP RAW_PORT <<< "$REG_LINE"
+        RAW_REGION="UNKNOWN"
+        RAW_ALIAS="$RAW_NODE"
+        RAW_OTA="false"
+    fi
+
+    CHAT_ID=$(echo "$CHAT_ID" | tr -cd '0-9-')
+    AGENT_REGION=$(echo "$RAW_REGION" | tr -cd 'a-zA-Z0-9' | cut -c 1-10)
+    NODE_NAME=$(echo "$RAW_NODE" | tr -cd 'a-zA-Z0-9_.-' | cut -c 1-30)
+    AGENT_IP=$(echo "$RAW_IP" | tr -cd 'a-zA-Z0-9.:\[\]-_,' | cut -c 1-150)
+    AGENT_PORT=$(echo "$RAW_PORT" | tr -cd '0-9' | cut -c 1-5)
+    NODE_ALIAS=$(echo "$RAW_ALIAS" | tr -d '"'\''\`\$\|&;<>\n\r' | cut -c 1-30)
+    [ -z "$NODE_ALIAS" ] && NODE_ALIAS="$NODE_NAME"
+    AGENT_OTA=$(echo "$RAW_OTA" | tr -cd 'a-z')
+    [ -z "$AGENT_OTA" ] && AGENT_OTA="false"
+
+    # [安全漏洞 #107 修复 + PR#123 加固] 拒绝私有、链路本地及保留 IP 防御 SSRF 内网探测
+    # 多 IP 注册串（下划线连接）必须逐段校验，防止 "1.2.3.4_192.168.1.1" 绕过锚定正则
+    _ssrf_hit=""
+    IFS='_' read -r -a _ip_parts <<< "$AGENT_IP"
+    for _seg in "${_ip_parts[@]}"; do
+        _seg="${_seg#[}"; _seg="${_seg%]}"   # 去除 v6 方括号
+        [ -z "$_seg" ] && continue
+        if [[ "$_seg" =~ ^127\.|^10\.|^192\.168\.|^172\.(1[6-9]|2[0-9]|3[0-1])\.|^169\.254\.|^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.|^::1$|^[fF][cC][0-9a-fA-F]{2}:|^[fF][eE][89abAB][0-9a-fA-F]:|^0\.|^224\.|^240\. ]]; then
+            _ssrf_hit="$_seg"
+            break
+        fi
+    done
+    if [ -n "$_ssrf_hit" ]; then
+        _register_reply "$CHAT_ID" "⛔ **安全拦截**：注册串含私网/保留/回环 IP ([${_ssrf_hit}])，已拒绝入库。"
+        return 1
+    fi
+
+    if [ -z "$NODE_NAME" ] || [ -z "$AGENT_IP" ] || [ -z "$AGENT_PORT" ] || [ -z "$CHAT_ID" ]; then
+        _register_reply "$CHAT_ID" "⛔ **安全拦截**：检测到非法注册载荷，请求已拒绝。"
+        return 1
+    fi
+
+    db_exec "INSERT INTO nodes (chat_id, node_name, agent_ip, agent_port, last_seen, region, node_alias, enable_ota) VALUES ('$CHAT_ID', '$NODE_NAME', '$AGENT_IP', '$AGENT_PORT', CURRENT_TIMESTAMP, '$AGENT_REGION', '$NODE_ALIAS', '$AGENT_OTA') ON CONFLICT(chat_id, node_name) DO UPDATE SET agent_ip='$AGENT_IP', agent_port='$AGENT_PORT', last_seen=CURRENT_TIMESTAMP, region='$AGENT_REGION', node_alias='$NODE_ALIAS', enable_ota='$AGENT_OTA';"
+
+    FMT_AGENT_IP=$(echo "$AGENT_IP" | tr '_' ',')
+    MAIN_SHOW_IP=$(echo "$FMT_AGENT_IP" | cut -d',' -f1)
+    BACKUP_SHOW_IP=$(echo "$FMT_AGENT_IP" | cut -d',' -f2-)
+    if [ -n "$BACKUP_SHOW_IP" ]; then
+        SHOW_MSG="✅ **司令部确认 (v${MASTER_VERSION})**%0A节点 \`${NODE_ALIAS}\` 档案已录入！%0A🌐 主通讯：\`${MAIN_SHOW_IP}\`%0A📡 容灾备用：\`${BACKUP_SHOW_IP}\`"
+    else
+        SHOW_MSG="✅ **司令部确认 (v${MASTER_VERSION})**%0A节点 \`${NODE_ALIAS}\` 档案已录入！%0A🌐 通讯 IP：\`${MAIN_SHOW_IP}\`"
+    fi
+    _register_reply "$CHAT_ID" "$SHOW_MSG"
+
+    REGION_DATA=$(db_exec "SELECT region, COUNT(*) FROM nodes WHERE chat_id='$CHAT_ID' GROUP BY region;")
+    if [ -n "$REGION_DATA" ]; then
+        BTNS="["
+        while IFS='|' read -r REGION_NAME NODE_COUNT; do
+            [ -z "$REGION_NAME" ] && REGION_NAME="UNKNOWN"
+            FLAG=$(get_flag "$REGION_NAME")
+            BTNS="$BTNS[{\"text\":\"$FLAG $REGION_NAME ($NODE_COUNT 台已登记)\",\"callback_data\":\"region:$REGION_NAME\"}],"
+        done <<< "$REGION_DATA"
+        BTNS="${BTNS%,}]"
+        [ "$REGISTER_LOCAL" == "true" ] || render_ui "$CHAT_ID" "" "🌍 **全视界战略雷达**\n请选择要检阅的战区：" "$BTNS"
+    fi
+    return 0
+}
+
+# 本地注册入口 (供配置管理工具调用，不经过 Telegram):
+#   tg_master.sh register '<#REGISTER# 载荷>' <chat_id>
+# 与在 Telegram 中发送该载荷等价，但结果只打印到标准输出
+if [ "${1:-}" == "register" ]; then
+    if [ -z "${2:-}" ] || [ -z "${3:-}" ]; then
+        echo "usage: $0 register '<#REGISTER# payload>' <chat_id>" >&2
+        exit 2
+    fi
+    REGISTER_LOCAL="true"
+    register_node "$3" "$2"
+    exit $?
+fi
+
+# ==========================================================
 # 3. 核心长轮询调度器
 # ==========================================================
 while true; do
@@ -319,80 +430,7 @@ while true; do
             # [业务流 C] 节点注册与通讯架构解包通道
             # ----------------------------------------------------------
             if [[ "$TEXT" == *"#REGISTER#"* ]]; then
-                REG_LINE=$(echo "$TEXT" | grep "#REGISTER#" | head -n 1 | tr -d '\` ')
-                
-                FIELD_COUNT=$(echo "$REG_LINE" | awk -F'|' '{print NF}')
-                if [ "$FIELD_COUNT" -ge 7 ]; then
-                    IFS='|' read -r MAGIC RAW_REGION RAW_NODE RAW_IP RAW_PORT RAW_ALIAS RAW_OTA <<< "$REG_LINE"
-                elif [ "$FIELD_COUNT" -eq 6 ]; then
-                    IFS='|' read -r MAGIC RAW_REGION RAW_NODE RAW_IP RAW_PORT RAW_ALIAS <<< "$REG_LINE"
-                    RAW_OTA="false"
-                elif [ "$FIELD_COUNT" -eq 5 ]; then
-                    IFS='|' read -r MAGIC RAW_REGION RAW_NODE RAW_IP RAW_PORT <<< "$REG_LINE"
-                    RAW_ALIAS="$RAW_NODE"
-                    RAW_OTA="false"
-                else
-                    IFS='|' read -r MAGIC RAW_NODE RAW_IP RAW_PORT <<< "$REG_LINE"
-                    RAW_REGION="UNKNOWN"
-                    RAW_ALIAS="$RAW_NODE"
-                    RAW_OTA="false"
-                fi
-                
-                CHAT_ID=$(echo "$CHAT_ID" | tr -cd '0-9-')
-                AGENT_REGION=$(echo "$RAW_REGION" | tr -cd 'a-zA-Z0-9' | cut -c 1-10)
-                NODE_NAME=$(echo "$RAW_NODE" | tr -cd 'a-zA-Z0-9_.-' | cut -c 1-30)
-                AGENT_IP=$(echo "$RAW_IP" | tr -cd 'a-zA-Z0-9.:\[\]-_,' | cut -c 1-150)
-                AGENT_PORT=$(echo "$RAW_PORT" | tr -cd '0-9' | cut -c 1-5)
-                NODE_ALIAS=$(echo "$RAW_ALIAS" | tr -d '"'\''\`\$\|&;<>\n\r' | cut -c 1-30)
-                [ -z "$NODE_ALIAS" ] && NODE_ALIAS="$NODE_NAME"
-                AGENT_OTA=$(echo "$RAW_OTA" | tr -cd 'a-z')
-                [ -z "$AGENT_OTA" ] && AGENT_OTA="false"
-                
-                # [安全漏洞 #107 修复 + PR#123 加固] 拒绝私有、链路本地及保留 IP 防御 SSRF 内网探测
-                # 多 IP 注册串（下划线连接）必须逐段校验，防止 "1.2.3.4_192.168.1.1" 绕过锚定正则
-                _ssrf_hit=""
-                IFS='_' read -r -a _ip_parts <<< "$AGENT_IP"
-                for _seg in "${_ip_parts[@]}"; do
-                    _seg="${_seg#[}"; _seg="${_seg%]}"   # 去除 v6 方括号
-                    [ -z "$_seg" ] && continue
-                    if [[ "$_seg" =~ ^127\.|^10\.|^192\.168\.|^172\.(1[6-9]|2[0-9]|3[0-1])\.|^169\.254\.|^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.|^::1$|^[fF][cC][0-9a-fA-F]{2}:|^[fF][eE][89abAB][0-9a-fA-F]:|^0\.|^224\.|^240\. ]]; then
-                        _ssrf_hit="$_seg"
-                        break
-                    fi
-                done
-                if [ -n "$_ssrf_hit" ]; then
-                    send_msg "$CHAT_ID" "⛔ **安全拦截**：注册串含私网/保留/回环 IP ([${_ssrf_hit}])，已拒绝入库。"
-                    continue
-                fi
-                
-                if [ -z "$NODE_NAME" ] || [ -z "$AGENT_IP" ] || [ -z "$AGENT_PORT" ] || [ -z "$CHAT_ID" ]; then
-                    send_msg "$CHAT_ID" "⛔ **安全拦截**：检测到非法注册载荷，请求已拒绝。"
-                    continue
-                fi
-
-                db_exec "INSERT INTO nodes (chat_id, node_name, agent_ip, agent_port, last_seen, region, node_alias, enable_ota) VALUES ('$CHAT_ID', '$NODE_NAME', '$AGENT_IP', '$AGENT_PORT', CURRENT_TIMESTAMP, '$AGENT_REGION', '$NODE_ALIAS', '$AGENT_OTA') ON CONFLICT(chat_id, node_name) DO UPDATE SET agent_ip='$AGENT_IP', agent_port='$AGENT_PORT', last_seen=CURRENT_TIMESTAMP, region='$AGENT_REGION', node_alias='$NODE_ALIAS', enable_ota='$AGENT_OTA';"
-                
-                FMT_AGENT_IP=$(echo "$AGENT_IP" | tr '_' ',')
-                MAIN_SHOW_IP=$(echo "$FMT_AGENT_IP" | cut -d',' -f1)
-                BACKUP_SHOW_IP=$(echo "$FMT_AGENT_IP" | cut -d',' -f2-)
-                if [ -n "$BACKUP_SHOW_IP" ]; then
-                    SHOW_MSG="✅ **司令部确认 (v${MASTER_VERSION})**%0A节点 \`${NODE_ALIAS}\` 档案已录入！%0A🌐 主通讯：\`${MAIN_SHOW_IP}\`%0A📡 容灾备用：\`${BACKUP_SHOW_IP}\`"
-                else
-                    SHOW_MSG="✅ **司令部确认 (v${MASTER_VERSION})**%0A节点 \`${NODE_ALIAS}\` 档案已录入！%0A🌐 通讯 IP：\`${MAIN_SHOW_IP}\`"
-                fi
-                send_msg "$CHAT_ID" "$SHOW_MSG"
-                
-                REGION_DATA=$(db_exec "SELECT region, COUNT(*) FROM nodes WHERE chat_id='$CHAT_ID' GROUP BY region;")
-                if [ -n "$REGION_DATA" ]; then
-                    BTNS="["
-                    while IFS='|' read -r REGION_NAME NODE_COUNT; do
-                        [ -z "$REGION_NAME" ] && REGION_NAME="UNKNOWN"
-                        FLAG=$(get_flag "$REGION_NAME")
-                        BTNS="$BTNS[{\"text\":\"$FLAG $REGION_NAME ($NODE_COUNT 台已登记)\",\"callback_data\":\"region:$REGION_NAME\"}],"
-                    done <<< "$REGION_DATA"
-                    BTNS="${BTNS%,}]"
-                    render_ui "$CHAT_ID" "" "🌍 **全视界战略雷达**\n请选择要检阅的战区：" "$BTNS"
-                fi
+                register_node "$CHAT_ID" "$TEXT"
                 continue
             fi
 

@@ -18,6 +18,7 @@
 - **DoH endpoint selection is cached per address family** — `sentinel_net_init` runs once per session and a pool node opens thousands of sessions a day, so the old code spent one `example.com` round trip per session (and up to 4x6s whenever the leading endpoints were down). `PROBE_DOH_TTL` (default 1800s, `0` disables) collapses that to a couple of probes per hour; a `PROBE_DOH_URLS` edit invalidates the cache
 
 ### ✨ Features
+- **Local node registration on the master** — `tg_master.sh register '<#REGISTER# payload>' <chat_id>` stores a node exactly as sending the payload to the bot would: the `#REGISTER#` handler moved into `register_node()`, shared by the Telegram loop and the subcommand, so both entries go through the same field sanitising, per-segment SSRF check and `(chat_id, node_name)` upsert. The bot only receives messages from people, never the agents' own `sendMessage` output, so until now every node had to be registered by forwarding its payload by hand; configuration management can now register a node it deployed. The local path prints its result instead of messaging Telegram. `IP_SENTINEL_MASTER_CONF` overrides the config path (used by `tests/test_master_register.sh`)
 - **Multi-IP pool support** — single Agent can maintain hundreds of IPs via round-robin batch dispatch
 - **Network namespace integration** — systemd units auto-prefixed with `ip netns exec` when `NETNS_NAME` is set
 - **CIDR filtering** — `IP_POOL_FILTER` selects which IPs from a netns interface to include in the maintenance pool
