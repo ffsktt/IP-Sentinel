@@ -75,8 +75,10 @@ log "SYSTEM" "INFO" "休眠结束，开始计算本轮任务轮盘..."
 if [[ -z "$MULTI_IP_MODE" ]] && [[ -n "$NETNS_NAME" ]]; then
     MULTI_IP_MODE="netns"
 fi
-if [[ -n "$MULTI_IP_MODE" ]] && [[ -f "${INSTALL_DIR}/core/ip_pool.sh" ]]; then
-    # net_common.sh 提供 sentinel_event()，ip_pool.sh 的轮次标记依赖它
+if [[ -n "$MULTI_IP_MODE" ]] && [[ -f "${INSTALL_DIR}/core/ip_pool.sh" ]] && [[ -f "${SCRIPT_DIR}/net_bind.sh" ]]; then
+    # net_bind.sh 把池地址规范化为 --target 槽位；net_common.sh 提供 sentinel_event()，
+    # ip_pool.sh 的轮次标记依赖它
+    source "${SCRIPT_DIR}/net_bind.sh"
     [ -f "${INSTALL_DIR}/core/net_common.sh" ] && source "${INSTALL_DIR}/core/net_common.sh"
     source "${INSTALL_DIR}/core/ip_pool.sh"
     if _ip_pool_dispatch; then

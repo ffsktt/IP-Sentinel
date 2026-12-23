@@ -51,13 +51,7 @@ if type net_list_targets >/dev/null 2>&1; then
 fi
 
 if [ -z "$AGENT_IP" ]; then
-    if [ -f "${INSTALL_DIR}/core/net_common.sh" ]; then
-        source "${INSTALL_DIR}/core/net_common.sh"
-        sentinel_net_init doh-only
-        RAW_IP=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -s -m 5 api.ip.sb/ip | tr -d '[:space:]')
-    else
-        RAW_IP=$(curl -${IP_PREF:-4} -s -m 5 api.ip.sb/ip | tr -d '[:space:]')
-    fi
+    RAW_IP=$(curl -${IP_PREF:-4} -s -m 5 api.ip.sb/ip | tr -d '[:space:]')
 
     # [防线/容灾] 为 IPv6 自动装载方括号护甲；API 失效时退回静态配置锚点
     if [ -n "$RAW_IP" ]; then

@@ -6,6 +6,21 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="${CONFIG_FILE:-/opt/ip_sentinel/config.conf}"
+
+# 解析可选单目标参数 (--target "<proto>|<pub>|<src>|<iface>")
+ARG_TARGET_SPEC=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target)
+            ARG_TARGET_SPEC="${2:-}"
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
 [ ! -f "$CONFIG_FILE" ] && exit 1
 source "$CONFIG_FILE"
 INSTALL_DIR="${INSTALL_DIR:-/opt/ip_sentinel}"
@@ -35,17 +50,17 @@ if ! type log >/dev/null 2>&1; then
     }
 fi
 
-# [v4.x] 统一出网构建器（DoH 绕行 + 源 IP 锁定），缺失时走下方各分支的内联兜底
+# [DoH 绕行 / 事件流] 叠加在 net_bind.sh 之上，缺失时各分支直接使用 NET_CURL_ARGS
 if [ -f "${INSTALL_DIR}/core/net_common.sh" ]; then
     source "${INSTALL_DIR}/core/net_common.sh"
 fi
 
 # ==========================================================
-# 0. Multi-IP pool: pick a random IP for this probe session
+# 0. Multi-IP pool: pick a random pool IP as this session's --target slot
 # ==========================================================
 if [[ -n "$MULTI_IP_MODE" ]] || [[ -n "$NETNS_NAME" ]]; then
-    # [快速声呐] fast 模式下沿用外部注入的 BIND_IP，避免 section 0 重选覆盖调用方指定的 IP
-    if [[ "${QC_MODE}" == "fast" && -n "$BIND_IP" ]]; then
+    # 调用方 (ip_pool.sh 快速声呐) 已经通过 --target 指定出口时不再重选
+    if [ -n "$ARG_TARGET_SPEC" ]; then
         :
     else
         _QUALITY_POOL=()
@@ -81,18 +96,7 @@ for line in sys.stdin:
             if [ ${#_QUALITY_POOL[@]} -gt 0 ]; then
                 _QP_IDX=$((RANDOM % ${#_QUALITY_POOL[@]}))
                 _QP_SELECTED="${_QUALITY_POOL[$_QP_IDX]}"
-                if [[ "$_QP_SELECTED" == *":"* ]]; then
-                    PUBLIC_IP="[${_QP_SELECTED}]"
-                    BIND_IP="[${_QP_SELECTED}]"
-                    IP_PREF="6"
-                else
-                    PUBLIC_IP="$_QP_SELECTED"
-                    BIND_IP="$_QP_SELECTED"
-                    IP_PREF="4"
-                fi
-                # net_list_targets prefers BIND_TARGETS (the node's primary slot);
-                # clear it so the deep probe below runs on the pool IP just picked.
-                BIND_TARGETS=""
+                ARG_TARGET_SPEC=$(net_normalize_target "$_QP_SELECTED")
             fi
         fi
     fi
@@ -104,21 +108,14 @@ fi
 # ==========================================================
 if [[ "${QC_MODE}" == "fast" ]]; then
     PROBE_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    FAST_BIND_ARGS=()
-    DYNAMIC_IP_PREF="-${IP_PREF:-4}"
-    if declare -f sentinel_net_init >/dev/null 2>&1; then
-        sentinel_net_init
-        FAST_BIND_ARGS=("${CURL_BIND_ARGS[@]}")
-    else
-        if [[ -n "$BIND_IP" ]]; then
-            # curl --interface 不接受带方括号的 IPv6，必须剥离后绑定；
-            # 若出口 IP 已漂移丢失，则降级为系统默认路由出网（与 mod_google 防线一致）。
-            RAW_BIND_IP=$(echo "$BIND_IP" | tr -d '[]')
-            if ip addr show 2>/dev/null | grep -Fqw "$RAW_BIND_IP"; then
-                FAST_BIND_ARGS=(--interface "$RAW_BIND_IP")
-            fi
-        fi
+    FAST_SPEC="${ARG_TARGET_SPEC:-$(net_list_targets | head -n 1)}"
+    FAST_ALLOW_FALLBACK="true"
+    [ -n "$ARG_TARGET_SPEC" ] && FAST_ALLOW_FALLBACK="false"
+    if ! net_build_curl_args "$FAST_SPEC" "$FAST_ALLOW_FALLBACK"; then
+        log "Quality" "WARN " "[${NET_TARGET_LABEL}] ⚠️ ${NET_BIND_REASON}，跳过快速声呐。"
+        exit 0
     fi
+    declare -f sentinel_doh_attach >/dev/null 2>&1 && sentinel_doh_attach
 
     # [HTML 兜底] net_common.sh 缺失、或 sw.js_data 版式变更时退回整页正则提取。
     extract_yt_gl() {
@@ -127,7 +124,7 @@ if [[ "${QC_MODE}" == "fast" ]]; then
 
     yt_html_probe() {
         local html
-        html=$(curl "${FAST_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 12 -s -L --compressed -A "$PROBE_UA" "$1")
+        html=$(curl "${NET_CURL_ARGS[@]}" -m 12 -s -L --compressed -A "$PROBE_UA" "$1")
         if [[ "$html" == *"www.google.cn"* ]]; then
             echo "CN"
         else
@@ -136,11 +133,11 @@ if [[ "${QC_MODE}" == "fast" ]]; then
     }
 
     log "Quality" "START" "========== 唤醒快速声呐 [区域: $REGION_NAME] =========="
-    log "Quality" "INFO " "当前出网 IP: ${BIND_IP:-${PUBLIC_IP:-Unknown}}"
+    log "Quality" "INFO " "当前出网 IP: ${NET_TARGET_LABEL} (IPv${NET_TARGET_PROTO} | ${NET_BIND_REASON})"
 
     # 核心 1: URL 跳转探测
     JUMP_GL=""
-    JUMP_HDR=$(curl "${FAST_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 10 -sI "http://www.google.com/")
+    JUMP_HDR=$(curl "${NET_CURL_ARGS[@]}" -m 10 -sI "http://www.google.com/")
     JUMP_LOC=$(echo "$JUMP_HDR" | grep -i "^location:" | tr -d '\r\n')
     if [ -z "$JUMP_LOC" ]; then
         JUMP_GL=""
@@ -201,7 +198,7 @@ if [[ "${QC_MODE}" == "fast" ]]; then
 
     # [出口校验] 绑定地址 vs Google 实际观测到的地址
     declare -f sentinel_check_egress >/dev/null 2>&1 && sentinel_check_egress \
-        "$(echo "${BIND_IP:-${PUBLIC_IP}}" | tr -d '[]')" "$YT_EGRESS_IP"
+        "$SENTINEL_EVENT_IP" "$YT_EGRESS_IP"
 
     # [终极审判] 任一核心命中 CN 即判定送中
     IS_CN=0
@@ -228,7 +225,7 @@ if [[ "${QC_MODE}" == "fast" ]]; then
 
     # [态势归档] 写入结构化事件流, 供池级日报做 per-IP / per-CIDR 归因
     declare -f sentinel_event >/dev/null 2>&1 && sentinel_event \
-        "$(echo "${BIND_IP:-${PUBLIC_IP:-unknown}}" | tr -d '[]')" "fastqc" "$FAST_VERDICT" \
+        "$SENTINEL_EVENT_IP" "fastqc" "$FAST_VERDICT" \
         "jump=${JUMP_GL:-x},pr=${YT_PR_GL:-x},mu=${YT_MU_GL:-x}"
 
     log "Quality" "END  " "========== 快速声呐结束，释放进程 =========="
@@ -319,6 +316,8 @@ run_quality_for_target() {
 
     local allow_fallback="true"
     [ "$total" -gt 1 ] && allow_fallback="false"
+    # 显式下发的出口 (IP 池随机抽取 / --target 指定) 同样禁止串测其他 IP
+    [ -n "$ARG_TARGET_SPEC" ] && allow_fallback="false"
 
     local slot_title="${NODE_ALIAS:-${NODE_NAME:-Unknown}}"
     net_parse_target "$spec"
@@ -345,7 +344,7 @@ run_quality_for_target() {
     local FINAL_ARGS=()
     if preflight_check "${PROBE_ARGS[@]}"; then
         FINAL_ARGS=("${PROBE_ARGS[@]}")
-    elif [ "$total" -eq 1 ]; then
+    elif [ "$allow_fallback" == "true" ]; then
         local FALLBACK_ARGS=("-y" "-j" "-f" "-${NET_TARGET_PROTO}")
         if preflight_check "${FALLBACK_ARGS[@]}"; then
             FINAL_ARGS=("${FALLBACK_ARGS[@]}")
@@ -360,8 +359,8 @@ run_quality_for_target() {
     local RAW_OUTPUT JSON_DATA ESC IP_ADDR
     # [DoH 绕行] 按本出口协议族选定 DoH 端点，经 CURL_HOME/.curlrc 注入第三方探针，绕开系统 DNS
     local SENTINEL_CURL_HOME=""
-    if declare -f sentinel_net_init >/dev/null 2>&1; then
-        sentinel_net_init
+    if declare -f sentinel_doh_attach >/dev/null 2>&1; then
+        sentinel_doh_attach
         SENTINEL_CURL_HOME=$(sentinel_make_doh_curlrc)
     fi
     if [ -n "$SENTINEL_CURL_HOME" ]; then
@@ -515,7 +514,11 @@ _👉 [🔍 详细信用图谱直达 (Scamalytics)](https://scamalytics.com/ip/$
 # 4. 顺序遍历全部绑定出口 (规避第三方探针临时文件并发冲突，并即时回传卡片)
 # ==========================================================
 TARGET_LIST=()
-mapfile -t TARGET_LIST < <(net_list_targets)
+if [ -n "$ARG_TARGET_SPEC" ]; then
+    TARGET_LIST=("$ARG_TARGET_SPEC")
+else
+    mapfile -t TARGET_LIST < <(net_list_targets)
+fi
 TOTAL_TARGETS=${#TARGET_LIST[@]}
 [ "$TOTAL_TARGETS" -eq 0 ] && exit 1
 

@@ -3,7 +3,8 @@
 # Module: ip_pool.sh
 # Multi-IP pool management — enumeration, CIDR filtering,
 # round-robin batch selection, and concurrent dispatch.
-# Sourced by runner.sh when MULTI_IP_MODE is configured.
+# Sourced by runner.sh when MULTI_IP_MODE is configured; jobs are handed
+# to the modules as net_bind.sh slots via --target.
 # ==========================================================
 
 _IP_POOL=()
@@ -150,11 +151,6 @@ _ip_pool_dispatch() {
     fi
 
     local pids=()
-    local tmp_files=()
-    local orig_config="${CONFIG_FILE}"
-
-    _ip_pool_cleanup() { for f in "${tmp_files[@]}"; do rm -f "$f"; done; }
-    trap _ip_pool_cleanup EXIT
 
     # `wait -n` needs bash >= 4.3. The previous probe — (wait -n 2>/dev/null; true)
     # — was unconditionally true because `; true` swallowed the return value, so
@@ -166,24 +162,12 @@ _ip_pool_dispatch() {
     fi
 
     for ip_addr in "${_IP_BATCH[@]}"; do
-        local ip_pref="4"
-        local safe_ip="$ip_addr"
-        if [[ "$ip_addr" == *":"* ]]; then
-            ip_pref="6"
-            safe_ip="[${ip_addr}]"
-        fi
-
-        local tmp_cfg
-        tmp_cfg=$(mktemp /tmp/ip_sentinel_rc.XXXXXX)
-        cp "$orig_config" "$tmp_cfg"
-        sed -i "s|^PUBLIC_IP=.*|PUBLIC_IP=\"${safe_ip}\"|" "$tmp_cfg"
-        sed -i "s|^BIND_IP=.*|BIND_IP=\"${safe_ip}\"|" "$tmp_cfg"
-        sed -i "s|^IP_PREF=.*|IP_PREF=\"${ip_pref}\"|" "$tmp_cfg"
-        # The node-level BIND_TARGETS (net_bind.sh slot list, migrated on upgrade to
-        # the primary address) outranks BIND_IP in the modules; clear it so each job
-        # resolves its single slot from the pool IP above instead of the primary.
-        echo 'BIND_TARGETS=""' >> "$tmp_cfg"
-        tmp_files+=("$tmp_cfg")
+        # Each pool address becomes one net_bind.sh slot and is handed to the
+        # module through upstream's single-target interface; the module then
+        # binds, validates and refuses cross-IP fallback exactly as it does for
+        # a slot from BIND_TARGETS.
+        local spec
+        spec=$(net_normalize_target "$ip_addr") || continue
 
         local target_mod="" mod_name=""
         if [ "$ENABLE_GOOGLE" == "true" ] && [ "$ENABLE_TRUST" == "true" ]; then
@@ -208,7 +192,7 @@ _ip_pool_dispatch() {
             # RANDOM is drawn in the parent so each subshell gets a distinct value.
             local stagger=$((RANDOM % 30))
             ( sleep "$stagger"
-              CONFIG_FILE="$tmp_cfg" nice -n 19 bash "${INSTALL_DIR}/core/${target_mod}" ) 200>&- &
+              nice -n 19 bash "${INSTALL_DIR}/core/${target_mod}" --target "$spec" ) 200>&- &
             pids+=($!)
         fi
 
@@ -229,33 +213,15 @@ _ip_pool_dispatch() {
 
     # ----------------------------------------------------------
     # [快速声呐] 每轮从 batch 中随机取 1 个 IP 做轻量送中探测
-    # 纯本地日志，不发 TG、不落趋势库；调用方注入 BIND_IP 后由
+    # 纯本地日志，不发 TG、不落趋势库；以 --target 指定出口后由
     # mod_quality.sh 的 QC_MODE=fast 分支完成三核判定。
     # ----------------------------------------------------------
     if { [ "$ENABLE_GOOGLE" == "true" ] || [ "$ENABLE_TRUST" == "true" ]; } && [ ${#_IP_BATCH[@]} -gt 0 ] && [ -x "${INSTALL_DIR}/core/mod_quality.sh" ]; then
         local qc_ip="${_IP_BATCH[$((RANDOM % ${#_IP_BATCH[@]}))]}"
-        local qc_pref="4"
-        local qc_safe="$qc_ip"
-        if [[ "$qc_ip" == *":"* ]]; then
-            qc_pref="6"
-            qc_safe="[${qc_ip}]"
-        fi
-
-        local qc_cfg
-        qc_cfg=$(mktemp /tmp/ip_sentinel_qc.XXXXXX)
-        cp "$orig_config" "$qc_cfg"
-        sed -i "s|^PUBLIC_IP=.*|PUBLIC_IP=\"${qc_safe}\"|" "$qc_cfg"
-        sed -i "s|^BIND_IP=.*|BIND_IP=\"${qc_safe}\"|" "$qc_cfg"
-        sed -i "s|^IP_PREF=.*|IP_PREF=\"${qc_pref}\"|" "$qc_cfg"
-        echo 'BIND_TARGETS=""' >> "$qc_cfg"
-
         log "POOL" "INFO" "Fast QC: random batch IP -> ${qc_ip}"
-        QC_MODE=fast CONFIG_FILE="$qc_cfg" nice -n 19 bash "${INSTALL_DIR}/core/mod_quality.sh" 200>&- || true
-        rm -f "$qc_cfg"
+        QC_MODE=fast nice -n 19 bash "${INSTALL_DIR}/core/mod_quality.sh" \
+            --target "$(net_normalize_target "$qc_ip")" 200>&- || true
     fi
-
-    _ip_pool_cleanup
-    trap - EXIT
 
     log "POOL" "INFO" "Batch complete: ${batch_size} IPs processed"
 

@@ -1,14 +1,15 @@
 #!/bin/bash
 # ==========================================================
 # Module: net_common.sh
-# Unified outbound builder for probe/care traffic.
-#   - source-IP pinning (--interface) with IP-drift degradation
-#   - DoH bypass: multi-endpoint, address-family aware, probe-selected
-#   - observability: stable tokens DOH_FALLBACK / DNS_HIJACK_SUSPECT
-# Sourced by modules. Safe when PROBE_DOH_URLS is empty (full disable).
+# Fork add-ons layered on upstream's net_bind.sh egress engine.
+#   - DoH bypass appended to NET_CURL_ARGS: multi-endpoint, family aware
+#   - observability: stable tokens DOH_FALLBACK / DNS_HIJACK_SUSPECT,
+#     structured event stream for per-IP attribution
+# Source binding stays entirely with net_bind.sh. Sourced by modules.
+# Safe when PROBE_DOH_URLS is empty (full disable).
 # ==========================================================
 
-# --- runtime anchors (re-source config so BIND_IP / IP_PREF are available) ---
+# --- runtime anchors (re-source config so PROBE_DOH_* / LOG_FILE are available) ---
 _sentinel_cfg="${CONFIG_FILE:-${INSTALL_DIR:-/opt/ip_sentinel}/config.conf}"
 [ -f "$_sentinel_cfg" ] && source "$_sentinel_cfg" 2>/dev/null || true
 
@@ -58,10 +59,9 @@ sentinel_event() {
         >> "${dir}/events-$(date -u +%Y%m%d).tsv" 2>/dev/null || true
 }
 
-# --- globals produced by sentinel_net_init ---
+# --- globals produced by sentinel_doh_attach ---
 SENTINEL_DOH_URL=""
-CURL_BIND_ARGS=()
-DYNAMIC_IP_PREF="-${IP_PREF:-4}"
+SENTINEL_EVENT_IP=""
 
 # --- helpers ---------------------------------------------------------------
 
@@ -108,7 +108,7 @@ sentinel_accept_language() {
 # functional probe of a candidate endpoint (also validates curl --doh-url support)
 _sentinel_doh_ok() {
     local url="$1"
-    curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" --doh-url "$url" \
+    curl "${NET_CURL_ARGS[@]}" --doh-url "$url" \
         -s -m 6 -o /dev/null "https://example.com/" 2>/dev/null
     return $?
 }
@@ -116,7 +116,7 @@ _sentinel_doh_ok() {
 # ----------------------------------------------------------
 # Selected-endpoint cache
 #
-# sentinel_net_init runs once per session and a pool node opens thousands of
+# sentinel_doh_attach runs once per session and a pool node opens thousands of
 # sessions a day, so re-probing every candidate every time cost one round trip
 # per session — and up to 4x6s whenever the leading endpoints were down. Caching
 # the winner per address family collapses that to a couple of probes per hour.
@@ -219,87 +219,25 @@ _sentinel_hijack_check() {
 }
 
 # ==========================================================
-# sentinel_net_init [doh-only]
-# Build CURL_BIND_ARGS / DYNAMIC_IP_PREF / SENTINEL_DOH_URL.
-#   doh-only: skip source-interface pinning (keep default route).
+# sentinel_doh_attach
+# Run after net_bind.sh's net_build_curl_args for the session's slot: picks a
+# DoH endpoint of the slot's address family, appends --doh-url to
+# NET_CURL_ARGS, and sets SENTINEL_EVENT_IP to the slot's public address.
 # ==========================================================
-sentinel_net_init() {
-    local mode="$1"
-    CURL_BIND_ARGS=()
-    DYNAMIC_IP_PREF="-${IP_PREF:-4}"
-    SENTINEL_EVENT_IP=$(echo "${BIND_IP:-${PUBLIC_IP:-unknown}}" | tr -d '[]')
-    local fam=""
+sentinel_doh_attach() {
+    SENTINEL_EVENT_IP="unknown"
+    case "${NET_TARGET_PUBLIC_RAW:-}" in
+        ""|auto|dev:*) ;;
+        *) SENTINEL_EVENT_IP="$NET_TARGET_PUBLIC_RAW" ;;
+    esac
 
-    if [[ "$mode" != "doh-only" && -n "${NET_TARGET_SPEC:-}" ]]; then
-        # ---- 1a. egress slot already resolved by net_bind.sh ----
-        # The caller ran net_build_curl_args for this session's slot, which did
-        # the exact-match liveness check and the fallback policy (single slot may
-        # degrade to the default route, multi-slot must not). Re-deriving from
-        # BIND_IP here would pin every multi-slot session to the node's primary
-        # address, so adopt its result and only layer DoH on top.
-        CURL_BIND_ARGS=("${NET_CURL_ARGS[@]}")
-        DYNAMIC_IP_PREF="${NET_DYNAMIC_IP_PREF:-$DYNAMIC_IP_PREF}"
-        fam="${NET_TARGET_PROTO:-}"
-        case "${NET_TARGET_PUBLIC_RAW:-}" in
-            ""|auto|dev:*) ;;
-            *) SENTINEL_EVENT_IP="$NET_TARGET_PUBLIC_RAW" ;;
-        esac
-    else
-        # ---- 1b. source-IP pinning with drift degradation (legacy BIND_IP) ----
-        # Strip the IPv6 armour *before* validating. ip_pool.sh writes IPv6 into the
-        # per-job config bracketed, and the guard used to test the bracketed string
-        # against a class that admits no "[", so every IPv6 job failed it, skipped
-        # pinning and egressed from the kernel's default source address — silently,
-        # since the degradation warning lives in the branch below. IPv4 jobs matched
-        # and were unaffected, which is why this surfaced as "the whole v6 half of
-        # the pool shares one exit".
-        # The class must not carry backslash escapes either: inside a POSIX bracket
-        # expression "\" is a literal member, so the old "\." merely widened the set.
-        local raw_bind=""
-        if [[ "$mode" != "doh-only" && -n "$BIND_IP" ]]; then
-            raw_bind=$(echo "$BIND_IP" | tr -d '[]')
-        fi
-        if [[ "$raw_bind" =~ ^[0-9a-fA-F:.]+$ ]]; then
-            # -Fqw needs both flags: -F stops an IPv4 dot from acting as a regex
-            # wildcard, -w stops a prefix hit — "198.51.100.21" would otherwise match
-            # a line holding only "198.51.100.216", so a departed address reads as
-            # live and curl then fails to bind with no degradation warning anywhere.
-            # A pool spanning a whole /24 is full of such prefix pairs.
-            if ! ip addr show 2>/dev/null | grep -Fqw "$raw_bind"; then
-                _sentinel_net_log "WARN " "configured egress IP ($raw_bind) lost, degraded to default route"
-                CURL_BIND_ARGS=()
-            else
-                CURL_BIND_ARGS=(--interface "$raw_bind")
-                if [[ "$BIND_IP" == *":"* ]]; then
-                    DYNAMIC_IP_PREF="-6"
-                elif [[ "$BIND_IP" == *"."* ]]; then
-                    DYNAMIC_IP_PREF="-4"
-                fi
-            fi
-        fi
-
-        # ---- 2. address-family for DoH candidate filtering ----
-        if [[ "$BIND_IP" == *":"* ]]; then
-            fam="6"
-        elif [[ "$BIND_IP" == *"."* ]]; then
-            fam="4"
-        elif [[ "$DYNAMIC_IP_PREF" == "-6" ]]; then
-            fam="6"
-        elif [[ "$DYNAMIC_IP_PREF" == "-4" ]]; then
-            fam="4"
-        fi
-    fi
-
-    # ---- 3. DoH selection ----
     SENTINEL_DOH_URL=""
-    _sentinel_select_doh "$fam"
-
-    # ---- 4. attach DoH to bind args ----
+    _sentinel_select_doh "${NET_TARGET_PROTO:-}"
     if [[ -n "$SENTINEL_DOH_URL" ]]; then
-        CURL_BIND_ARGS+=(--doh-url "$SENTINEL_DOH_URL")
+        NET_CURL_ARGS+=(--doh-url "$SENTINEL_DOH_URL")
     fi
 
-    # ---- 5. hijack self-check (local log only) ----
+    # hijack self-check (local log only)
     _sentinel_hijack_check
 }
 
@@ -345,7 +283,7 @@ sentinel_yt_probe() {
     SENTINEL_YT_GL=""
     SENTINEL_YT_IP=""
 
-    body=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 12 -s --compressed \
+    body=$(curl "${NET_CURL_ARGS[@]}" -m 12 -s --compressed \
         -A "${PROBE_UA:-$SENTINEL_PROBE_UA}" "https://${host}/sw.js_data" 2>/dev/null) || return 1
 
     if [[ "$body" == *"www.google.cn"* ]]; then
@@ -369,10 +307,9 @@ sentinel_check_egress() {
     local expected="$1" observed="$2"
     [ -n "$expected" ] && [ -n "$observed" ] || return 0
 
-    # mod_google's CURRENT_IP degrades to the literal "Unknown" when neither
-    # PUBLIC_IP nor BIND_IP is set (a plain single-IP node), which is not an
-    # address to compare against — reporting it would be a guaranteed false
-    # positive on every such session.
+    # An unbound slot has no address to compare against ("auto", "unknown",
+    # dev:<iface>) — reporting it would be a guaranteed false positive on every
+    # such session.
     case "$expected" in
         *[!0-9a-fA-F:.]*) return 0 ;;
         *.*|*:*) ;;

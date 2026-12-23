@@ -82,20 +82,19 @@ probe_isp_info() {
 
 [ -f "${INSTALL_DIR}/core/net_common.sh" ] && source "${INSTALL_DIR}/core/net_common.sh"
 
-# Egress echo for the slot net_build_curl_args just resolved. Through DoH first:
-# behind a hijacking resolver (sniproxy netns) the echo host itself resolves to
-# the proxy and reports the proxy's address. Sets SLOT_IP and CURL_BIND_ARGS
-# (also reused for the ISP lookup); runs in the caller's shell so both escape.
-report_probe_slot() {
-    SLOT_IP=""
-    CURL_BIND_ARGS=("${NET_CURL_ARGS[@]}")
-    if declare -f sentinel_net_init >/dev/null 2>&1; then
-        sentinel_net_init
-        SLOT_IP=$(curl "${CURL_BIND_ARGS[@]}" -s -m "$1" api.ip.sb/ip 2>/dev/null | tr -d '[:space:]')
-    fi
-    if ! net_is_valid_ipv4 "$SLOT_IP" && ! net_is_valid_ipv6 "$SLOT_IP"; then
-        SLOT_IP=$(net_probe_egress_ip "$NET_TARGET_PROTO" "$( [ "$NET_BIND_STATUS" == "ok" ] && echo "$NET_TARGET_BIND_SRC" || echo "auto" )" "$1" || true)
-    fi
+# [DoH 绕行] 解析劫持环境 (sniproxy netns) 下，回显域名会被解析到代理，测出的是代理地址。
+# 对 net_build_curl_args 选定的出口按其协议族选 DoH，经 CURL_HOME/.curlrc 注入，
+# 上游的 net_probe_egress_ip / probe_isp_info 原样调用即可生效。
+REPORT_CURL_HOMES=()
+report_doh_env() {
+    unset CURL_HOME
+    declare -f sentinel_doh_attach >/dev/null 2>&1 || return 0
+    sentinel_doh_attach
+    local d
+    d=$(sentinel_make_doh_curlrc)
+    [ -n "$d" ] || return 0
+    REPORT_CURL_HOMES+=("$d")
+    export CURL_HOME="$d"
 }
 
 TARGET_LIST=()
@@ -105,11 +104,11 @@ TOTAL_TARGETS=${#TARGET_LIST[@]}
 NET_SUMMARY_BLOCK=""
 if [ "$TOTAL_TARGETS" -le 1 ]; then
     net_build_curl_args "${TARGET_LIST[0]}" "true"
-    report_probe_slot 5
-    CURRENT_IP="$SLOT_IP"
+    report_doh_env
+    CURRENT_IP=$(net_probe_egress_ip "$NET_TARGET_PROTO" "$( [ "$NET_BIND_STATUS" == "ok" ] && echo "$NET_TARGET_BIND_SRC" || echo "auto" )" 5 || true)
     [ -z "$CURRENT_IP" ] && CURRENT_IP="${NET_TARGET_PUBLIC:-${PUBLIC_IP:-$BIND_IP}}"
     CURRENT_IP=$(net_wrap_ip "$CURRENT_IP")
-    IP_TYPE=$(probe_isp_info "${CURL_BIND_ARGS[@]}")
+    IP_TYPE=$(probe_isp_info "${NET_CURL_ARGS[@]}")
     NET_SUMMARY_BLOCK="📡 **出口 IP**: \`${CURRENT_IP}\`
 🛡️ **IP 属性**: ${IP_TYPE}"
 else
@@ -119,11 +118,11 @@ else
             NET_SUMMARY_BLOCK="${NET_SUMMARY_BLOCK}
 • \`IPv${NET_TARGET_PROTO}\` (\`${NET_TARGET_IFACE}\`): \`${NET_TARGET_PUBLIC}\` | ⚠️ 网卡/IP 离线"
         else
-            report_probe_slot 4
-            LIVE_IP="$SLOT_IP"
+            report_doh_env
+            LIVE_IP=$(net_probe_egress_ip "$NET_TARGET_PROTO" "$( [ "$NET_BIND_STATUS" == "ok" ] && echo "$NET_TARGET_BIND_SRC" || echo "auto" )" 4 || true)
             if [ -n "$LIVE_IP" ]; then
                 LIVE_IP=$(net_wrap_ip "$LIVE_IP")
-                SLOT_ISP=$(probe_isp_info "${CURL_BIND_ARGS[@]}")
+                SLOT_ISP=$(probe_isp_info "${NET_CURL_ARGS[@]}")
                 NET_SUMMARY_BLOCK="${NET_SUMMARY_BLOCK}
 • \`IPv${NET_TARGET_PROTO}\` (\`${NET_TARGET_IFACE}\`): \`${LIVE_IP}\` | ${SLOT_ISP}"
             else
@@ -133,6 +132,10 @@ else
         fi
     done
 fi
+
+# DoH 仅作用于上方出口探测，后续 TG 推送等请求恢复系统默认解析
+unset CURL_HOME
+for d in "${REPORT_CURL_HOMES[@]}"; do sentinel_rm_doh_curlrc "$d"; done
 
 # [全视界旗帜引擎] 动态国旗渲染装配
 BASE_CC="${REGION_CODE%%-*}"

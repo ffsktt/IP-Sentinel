@@ -73,6 +73,8 @@ fi
 
 ALLOW_FALLBACK="true"
 [ "$TOTAL_TARGETS" -gt 1 ] && ALLOW_FALLBACK="false"
+# 显式下发的出口 (调度器 / IP 池经 --target 指定) 同样禁止串跑到其他 IP
+[ -n "$ARG_TARGET_SPEC" ] && ALLOW_FALLBACK="false"
 
 if ! net_build_curl_args "$ACTIVE_TARGET_SPEC" "$ALLOW_FALLBACK"; then
     log_msg "WARN " "[${NET_TARGET_LABEL}] ⚠️ ${NET_BIND_REASON}，跳过本出口。"
@@ -167,12 +169,10 @@ find "$COOKIE_DIR" -type f -name "trust_*.txt" -mtime +14 -delete 2>/dev/null ||
 # ----------------------------------------------------------
 # 网络锚定与协议自适应 (由 net_bind.sh 统一构造)
 # ----------------------------------------------------------
-# net_bind.sh 已解析并校验本会话出口 (NET_CURL_ARGS)；net_common.sh 在其上叠加 DoH 绕行
-CURL_BIND_ARGS=("${NET_CURL_ARGS[@]}")
-DYNAMIC_IP_PREF="$NET_DYNAMIC_IP_PREF"
+# [DoH 绕行] 在 net_bind.sh 构建的 NET_CURL_ARGS 上追加 --doh-url
 if [ -f "${INSTALL_DIR}/core/net_common.sh" ]; then
     source "${INSTALL_DIR}/core/net_common.sh"
-    sentinel_net_init
+    sentinel_doh_attach
 fi
 
 if [ "$NET_BIND_STATUS" == "fallback" ]; then
@@ -195,7 +195,7 @@ for ((i=1; i<=STEP_COUNT; i++)); do
     TARGET_URL=${TRUST_URLS[$((RANDOM % ${#TRUST_URLS[@]}))]}
     
     # [v4.1.6] 统一数组化执行、挂载持久化 Cookie (-b -c) 并精准捕获底层死因
-    HTTP_CODE=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" \
+    HTTP_CODE=$(curl "${NET_CURL_ARGS[@]}" \
         -b "$COOKIE_FILE" -c "$COOKIE_FILE" -A "$CURRENT_UA" \
         -H "Accept: text/html,application/xhtml+xml;q=0.9,image/avif,image/webp,*/*;q=0.8" \
         -H "Accept-Language: $ACCEPT_LANG" \

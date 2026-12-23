@@ -80,6 +80,8 @@ fi
 
 ALLOW_FALLBACK="true"
 [ "$TOTAL_TARGETS" -gt 1 ] && ALLOW_FALLBACK="false"
+# 显式下发的出口 (调度器 / IP 池经 --target 指定) 同样禁止串跑到其他 IP
+[ -n "$ARG_TARGET_SPEC" ] && ALLOW_FALLBACK="false"
 
 if ! net_build_curl_args "$ACTIVE_TARGET_SPEC" "$ALLOW_FALLBACK"; then
     log "$MODULE_NAME" "WARN " "[${NET_TARGET_LABEL}] ⚠️ ${NET_BIND_REASON}，跳过本出口。"
@@ -198,12 +200,10 @@ log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] Cookie 身份库已挂载: ${COO
 # -----------------------------------------------------------
 # [网络栈探底] 统一引擎构建的协议自适应与出站绑定参数
 # -----------------------------------------------------------
-# net_bind.sh 已解析并校验本会话出口 (NET_CURL_ARGS)；net_common.sh 在其上叠加 DoH 绕行
-CURL_BIND_ARGS=("${NET_CURL_ARGS[@]}")
-DYNAMIC_IP_PREF="$NET_DYNAMIC_IP_PREF"
+# [DoH 绕行] 在 net_bind.sh 构建的 NET_CURL_ARGS 上追加 --doh-url
 if [ -f "${INSTALL_DIR}/core/net_common.sh" ]; then
     source "${INSTALL_DIR}/core/net_common.sh"
-    sentinel_net_init
+    sentinel_doh_attach
 fi
 
 if [ "$NET_BIND_STATUS" == "fallback" ]; then
@@ -309,11 +309,11 @@ for ((i=1; i<=TOTAL_ACTIONS; i++)); do
 
     # [v4.1.3 & v4.1.5 修复] 统一执行 curl，70% 概率携带同业务域 Referer
     if [ -n "$CTX_REF" ] && [ $((RANDOM % 100)) -lt 70 ]; then
-        CODE=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 15 -s --compressed -L -o /dev/null -w "%{http_code}" \
+        CODE=$(curl "${NET_CURL_ARGS[@]}" -m 15 -s --compressed -L -o /dev/null -w "%{http_code}" \
              -b "$COOKIE_FILE" -c "$COOKIE_FILE" -A "$SESSION_UA" \
              -H "Accept-Language: $LANG_ACCEPT" -H "Referer: $CTX_REF" "$TARGET_URL")
     else
-        CODE=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 15 -s --compressed -L -o /dev/null -w "%{http_code}" \
+        CODE=$(curl "${NET_CURL_ARGS[@]}" -m 15 -s --compressed -L -o /dev/null -w "%{http_code}" \
              -b "$COOKIE_FILE" -c "$COOKIE_FILE" -A "$SESSION_UA" \
              -H "Accept-Language: $LANG_ACCEPT" "$TARGET_URL")
     fi
@@ -369,7 +369,7 @@ log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] 启动三核交叉验证 (URL跳
 
 # 核心 1: 传统 URL 跳转探测 (请求 www 才能触发准确跳转)
 # [v4.1.2] 追加持久化 Cookie
-JUMP_HDR=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 10 -sI -b "$COOKIE_FILE" -c "$COOKIE_FILE" "http://www.google.com/")
+JUMP_HDR=$(curl "${NET_CURL_ARGS[@]}" -m 10 -sI -b "$COOKIE_FILE" -c "$COOKIE_FILE" "http://www.google.com/")
 JUMP_LOC=$(echo "$JUMP_HDR" | grep -i "^location:" | tr -d '\r\n')
 JUMP_GL=""
 
@@ -434,7 +434,7 @@ extract_yt_gl() {
 
 yt_html_probe() {
     local html
-    html=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 12 -s --compressed -L -A "$PROBE_UA" "$1")
+    html=$(curl "${NET_CURL_ARGS[@]}" -m 12 -s --compressed -L -A "$PROBE_UA" "$1")
     if [[ "$html" == *"www.google.cn"* ]]; then
         echo "CN"
     else
@@ -464,7 +464,7 @@ fi
 # [出口校验] 绑定地址与 Google 实际观测到的地址不一致，意味着本轮裁决其实属于
 # 另一个 IP——netns 路由或策略路由绕开了 --interface，且此前完全无告警。
 declare -f sentinel_check_egress >/dev/null 2>&1 && sentinel_check_egress \
-    "$(echo "$CURRENT_IP" | tr -d '[]')" "$YT_EGRESS_IP"
+    "$SENTINEL_EVENT_IP" "$YT_EGRESS_IP"
 
 # [坐标规整] 兼容横杠分割体系，并修正英区缩写
 TARGET_CC="${REGION_CODE%%-*}"
@@ -512,6 +512,6 @@ log "$MODULE_NAME" "SCORE" "[${TARGET_LOG_TAG}] 自检结论: $STATUS"
 
 # [态势归档] 写入结构化事件流, 供池级日报做 per-IP / per-CIDR 归因
 declare -f sentinel_event >/dev/null 2>&1 && sentinel_event \
-    "$(echo "$CURRENT_IP" | tr -d '[]')" "geo" "$GEO_VERDICT" \
+    "$SENTINEL_EVENT_IP" "geo" "$GEO_VERDICT" \
     "jump=${JUMP_GL:-x},pr=${YT_PR_GL:-x},mu=${YT_MU_GL:-x},tgt=${TARGET_CC}"
 log "$MODULE_NAME" "END  " "[${TARGET_LOG_TAG}] ========== 会话结束，释放进程 =========="
