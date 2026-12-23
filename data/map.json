@@ -695,6 +695,16 @@
               ]
             },
             {
+              "id": "TN",
+              "name": "Tennessee (田纳西州)",
+              "cities": [
+                {
+                  "id": "Nashville",
+                  "name": "Nashville (纳什维尔)"
+                }
+              ]
+            },
+            {
               "id": "TX",
               "name": "Texas (得克萨斯州)",
               "cities": [
@@ -842,6 +852,23 @@
                 {
                   "id": "Lagos",
                   "name": "Lagos (拉各斯)"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ZA",
+          "name": "South Africa (南非)",
+          "keyword_file": "kw_ZA.txt",
+          "states": [
+            {
+              "id": "Default",
+              "name": "Default State",
+              "cities": [
+                {
+                  "id": "Johannesburg",
+                  "name": "Johannesburg (约翰内斯堡)"
                 }
               ]
             }

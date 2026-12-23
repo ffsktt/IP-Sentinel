@@ -193,7 +193,7 @@ _sentinel_select_doh() {
     done
 
     _sentinel_net_log "WARN " "DOH_FALLBACK all DoH endpoints unreachable, fallback to system DNS"
-    sentinel_event "$(echo "${BIND_IP:-${PUBLIC_IP:-unknown}}" | tr -d '[]')" "dns" "DOH_FALLBACK" "-"
+    sentinel_event "${SENTINEL_EVENT_IP:-unknown}" "dns" "DOH_FALLBACK" "-"
     return 1
 }
 
@@ -214,7 +214,7 @@ _sentinel_hijack_check() {
     sys_ip=$(getent ahostsv4 www.google.com 2>/dev/null | awk '{print $1; exit}')
     if [[ -n "$sys_ip" ]] && _sentinel_is_private_ip "$sys_ip"; then
         _sentinel_net_log "WARN " "DNS_HIJACK_SUSPECT system resolver returned non-public IP (${sys_ip}) for www.google.com"
-        sentinel_event "$(echo "${BIND_IP:-${PUBLIC_IP:-unknown}}" | tr -d '[]')" "dns" "HIJACK" "sys=${sys_ip}"
+        sentinel_event "${SENTINEL_EVENT_IP:-unknown}" "dns" "HIJACK" "sys=${sys_ip}"
     fi
 }
 
@@ -227,50 +227,67 @@ sentinel_net_init() {
     local mode="$1"
     CURL_BIND_ARGS=()
     DYNAMIC_IP_PREF="-${IP_PREF:-4}"
+    SENTINEL_EVENT_IP=$(echo "${BIND_IP:-${PUBLIC_IP:-unknown}}" | tr -d '[]')
+    local fam=""
 
-    # ---- 1. source-IP pinning with drift degradation ----
-    # Strip the IPv6 armour *before* validating. ip_pool.sh writes IPv6 into the
-    # per-job config bracketed, and the guard used to test the bracketed string
-    # against a class that admits no "[", so every IPv6 job failed it, skipped
-    # pinning and egressed from the kernel's default source address — silently,
-    # since the degradation warning lives in the branch below. IPv4 jobs matched
-    # and were unaffected, which is why this surfaced as "the whole v6 half of
-    # the pool shares one exit".
-    # The class must not carry backslash escapes either: inside a POSIX bracket
-    # expression "\" is a literal member, so the old "\." merely widened the set.
-    local raw_bind=""
-    if [[ "$mode" != "doh-only" && -n "$BIND_IP" ]]; then
-        raw_bind=$(echo "$BIND_IP" | tr -d '[]')
-    fi
-    if [[ "$raw_bind" =~ ^[0-9a-fA-F:.]+$ ]]; then
-        # -Fqw needs both flags: -F stops an IPv4 dot from acting as a regex
-        # wildcard, -w stops a prefix hit — "198.51.100.21" would otherwise match
-        # a line holding only "198.51.100.216", so a departed address reads as
-        # live and curl then fails to bind with no degradation warning anywhere.
-        # A pool spanning a whole /24 is full of such prefix pairs.
-        if ! ip addr show 2>/dev/null | grep -Fqw "$raw_bind"; then
-            _sentinel_net_log "WARN " "configured egress IP ($raw_bind) lost, degraded to default route"
-            CURL_BIND_ARGS=()
-        else
-            CURL_BIND_ARGS=(--interface "$raw_bind")
-            if [[ "$BIND_IP" == *":"* ]]; then
-                DYNAMIC_IP_PREF="-6"
-            elif [[ "$BIND_IP" == *"."* ]]; then
-                DYNAMIC_IP_PREF="-4"
+    if [[ "$mode" != "doh-only" && -n "${NET_TARGET_SPEC:-}" ]]; then
+        # ---- 1a. egress slot already resolved by net_bind.sh ----
+        # The caller ran net_build_curl_args for this session's slot, which did
+        # the exact-match liveness check and the fallback policy (single slot may
+        # degrade to the default route, multi-slot must not). Re-deriving from
+        # BIND_IP here would pin every multi-slot session to the node's primary
+        # address, so adopt its result and only layer DoH on top.
+        CURL_BIND_ARGS=("${NET_CURL_ARGS[@]}")
+        DYNAMIC_IP_PREF="${NET_DYNAMIC_IP_PREF:-$DYNAMIC_IP_PREF}"
+        fam="${NET_TARGET_PROTO:-}"
+        case "${NET_TARGET_PUBLIC_RAW:-}" in
+            ""|auto|dev:*) ;;
+            *) SENTINEL_EVENT_IP="$NET_TARGET_PUBLIC_RAW" ;;
+        esac
+    else
+        # ---- 1b. source-IP pinning with drift degradation (legacy BIND_IP) ----
+        # Strip the IPv6 armour *before* validating. ip_pool.sh writes IPv6 into the
+        # per-job config bracketed, and the guard used to test the bracketed string
+        # against a class that admits no "[", so every IPv6 job failed it, skipped
+        # pinning and egressed from the kernel's default source address — silently,
+        # since the degradation warning lives in the branch below. IPv4 jobs matched
+        # and were unaffected, which is why this surfaced as "the whole v6 half of
+        # the pool shares one exit".
+        # The class must not carry backslash escapes either: inside a POSIX bracket
+        # expression "\" is a literal member, so the old "\." merely widened the set.
+        local raw_bind=""
+        if [[ "$mode" != "doh-only" && -n "$BIND_IP" ]]; then
+            raw_bind=$(echo "$BIND_IP" | tr -d '[]')
+        fi
+        if [[ "$raw_bind" =~ ^[0-9a-fA-F:.]+$ ]]; then
+            # -Fqw needs both flags: -F stops an IPv4 dot from acting as a regex
+            # wildcard, -w stops a prefix hit — "198.51.100.21" would otherwise match
+            # a line holding only "198.51.100.216", so a departed address reads as
+            # live and curl then fails to bind with no degradation warning anywhere.
+            # A pool spanning a whole /24 is full of such prefix pairs.
+            if ! ip addr show 2>/dev/null | grep -Fqw "$raw_bind"; then
+                _sentinel_net_log "WARN " "configured egress IP ($raw_bind) lost, degraded to default route"
+                CURL_BIND_ARGS=()
+            else
+                CURL_BIND_ARGS=(--interface "$raw_bind")
+                if [[ "$BIND_IP" == *":"* ]]; then
+                    DYNAMIC_IP_PREF="-6"
+                elif [[ "$BIND_IP" == *"."* ]]; then
+                    DYNAMIC_IP_PREF="-4"
+                fi
             fi
         fi
-    fi
 
-    # ---- 2. address-family for DoH candidate filtering ----
-    local fam=""
-    if [[ "$BIND_IP" == *":"* ]]; then
-        fam="6"
-    elif [[ "$BIND_IP" == *"."* ]]; then
-        fam="4"
-    elif [[ "$DYNAMIC_IP_PREF" == "-6" ]]; then
-        fam="6"
-    elif [[ "$DYNAMIC_IP_PREF" == "-4" ]]; then
-        fam="4"
+        # ---- 2. address-family for DoH candidate filtering ----
+        if [[ "$BIND_IP" == *":"* ]]; then
+            fam="6"
+        elif [[ "$BIND_IP" == *"."* ]]; then
+            fam="4"
+        elif [[ "$DYNAMIC_IP_PREF" == "-6" ]]; then
+            fam="6"
+        elif [[ "$DYNAMIC_IP_PREF" == "-4" ]]; then
+            fam="4"
+        fi
     fi
 
     # ---- 3. DoH selection ----

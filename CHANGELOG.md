@@ -41,6 +41,16 @@
 - `core/install.sh` now fetches `core/net_common.sh`, which had only ever been in the `install/sys_daemon.sh` OTA list — fresh installs silently lost both DoH bypass and the event stream because every call site is `declare -f` guarded
 - Runtime schedule-budget warning in `core/ip_pool.sh` when `ceil(batch/concurrency)` cannot fit the cron period
 - DoH degradation and DNS-hijack counts are emitted as `dns` events by `core/net_common.sh`, so on pool nodes they share the report's 24h window; the legacy `tail -n 1000` sample would have under-reported them by roughly two orders of magnitude, and it now renders only for single-IP nodes
+- Merged upstream v4.4.0 (`core/net_bind.sh` multi-egress / dual-stack binding). `sentinel_net_init` now adopts the slot `net_build_curl_args` already resolved (exact-match liveness check, no cross-IP fallback in multi-slot mode) and only layers DoH on top, so `BIND_TARGETS` slots keep DoH bypass and per-slot event attribution. Pool jobs and the deep-probe pool pick clear `BIND_TARGETS` — the upgrade migration writes the node's primary address there, which would otherwise outrank the per-job `BIND_IP` and pin the whole pool to one exit. The daily report's egress/ISP echo goes through DoH first and falls back to `net_probe_egress_ip`, since behind a hijacking resolver the echo host itself resolves to the proxy
+
+## [v4.4.0] - 2026-09-21
+
+### ✨ Features
+- **多出口双栈绑定引擎** (#123) — 新增 `core/net_bind.sh` 统一绑定引擎，支持多网卡、多 IP、IPv4+IPv6 双栈并发出站绑定；安装时全网口雷达扫描，支持单选、多选组合（如 `1,3`）同时养护多个 IP，彻底解决单出口探针假死与流媒体失明误报
+
+### 🔒 Security
+- **master 私网拦截逐段校验** — 多 IP 注册串（下划线连接）逐段过私网正则，防止 `8.8.8.8_192.168.1.1` 绕过锚定正则造成 SSRF 内网探测
+- **runner net_bind 缺失降级告警** — `net_bind.sh` 缺失时降级为单目标模式并输出 WARN，避免节点静默丢失多出口能力
 
 ## [v4.3.4] - 2026-08-26
 

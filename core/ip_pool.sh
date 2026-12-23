@@ -179,6 +179,10 @@ _ip_pool_dispatch() {
         sed -i "s|^PUBLIC_IP=.*|PUBLIC_IP=\"${safe_ip}\"|" "$tmp_cfg"
         sed -i "s|^BIND_IP=.*|BIND_IP=\"${safe_ip}\"|" "$tmp_cfg"
         sed -i "s|^IP_PREF=.*|IP_PREF=\"${ip_pref}\"|" "$tmp_cfg"
+        # The node-level BIND_TARGETS (net_bind.sh slot list, migrated on upgrade to
+        # the primary address) outranks BIND_IP in the modules; clear it so each job
+        # resolves its single slot from the pool IP above instead of the primary.
+        echo 'BIND_TARGETS=""' >> "$tmp_cfg"
         tmp_files+=("$tmp_cfg")
 
         local target_mod="" mod_name=""
@@ -243,6 +247,7 @@ _ip_pool_dispatch() {
         sed -i "s|^PUBLIC_IP=.*|PUBLIC_IP=\"${qc_safe}\"|" "$qc_cfg"
         sed -i "s|^BIND_IP=.*|BIND_IP=\"${qc_safe}\"|" "$qc_cfg"
         sed -i "s|^IP_PREF=.*|IP_PREF=\"${qc_pref}\"|" "$qc_cfg"
+        echo 'BIND_TARGETS=""' >> "$qc_cfg"
 
         log "POOL" "INFO" "Fast QC: random batch IP -> ${qc_ip}"
         QC_MODE=fast CONFIG_FILE="$qc_cfg" nice -n 19 bash "${INSTALL_DIR}/core/mod_quality.sh" 200>&- || true
